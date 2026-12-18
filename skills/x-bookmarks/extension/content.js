@@ -13,7 +13,7 @@
 
   const SCROLL_DELAY_MS = 2000;
   const MAX_IDLE_ROUNDS = 3;
-  const DEFAULT_MAX_ROUNDS = 20;
+  const DEFAULT_MAX_ROUNDS = 500;
 
   // --- State ---
 
@@ -22,10 +22,16 @@
   let hudTimer;
   let stopRequested = false;
   const collected = new Map();
-  const linkedText = new Set();
+  let cardKeys;
+  let seen;
+  let run;
+  const prior = new Set();
+  let message = '';
+  let exportId;
+  const skipped = new Set();
   let missingLinks = 0;
   let stopReason = '';
-  let stats = { rounds: 0, saved: 0, deduped: 0, idle: 0 };
+  let stats = { rounds: 0, duplicates: 0 };
 
   // --- HUD ---
 
@@ -54,26 +60,6 @@
   function removeHUD() {
     const hud = document.getElementById('x-fetcher-hud');
     if (hud) hud.remove();
-  }
-
-  // --- Toast ---
-
-  function showToast(message, type = 'info') {
-    const toast = document.createElement('div');
-    const bg = type === 'success' ? '#00ba7c' : type === 'error' ? '#f4212e' : '#1d9bf0';
-    toast.style.cssText = `
-      position: fixed; bottom: 20px; right: 20px; z-index: 99999;
-      background: ${bg}; color: white; padding: 10px 16px;
-      border-radius: 8px; font: 13px/1.4 system-ui, sans-serif;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.3); max-width: 300px;
-      transition: opacity 0.3s;
-    `;
-    toast.textContent = message;
-    document.body.appendChild(toast);
-    setTimeout(() => {
-      toast.style.opacity = '0';
-      setTimeout(() => toast.remove(), 300);
-    }, 3000);
   }
 
   // --- DOM Extraction ---
@@ -176,9 +162,23 @@
 
   // --- Scroll + Collect ---
 
-  function scrollToTop() {
-    window.scrollTo(0, 0);
-    return new Promise((r) => setTimeout(r, 800));
+  async function request(msg) {
+    const response = await chrome.runtime.sendMessage(msg);
+    if (!response?.success) throw new Error(response?.error || 'X Fetcher did not respond.');
+    return response;
+  }
+
+  function context() {
+    const source = detectSource();
+    const profile = document.querySelector('[data-testid="AppTabBar_Profile_Link"]');
+    const account = profile?.getAttribute('href')?.split('/')[1]?.toLowerCase() || '';
+    const path = window.location.pathname.toLowerCase().replace(/\/$/, '');
+    const feed = /^\/i\/history(?:\/(likes|bookmarks))?$/.test(path) ? source : path;
+    return { source, account, scope: [account || 'local', source, feed].join(':') };
+  }
+
+  function progress() {
+    return `Round ${stats.rounds} · ${collected.size + skipped.size} total · ${collected.size - prior.size} new · ${collected.size} to export · ${stats.duplicates} repeats · ${skipped.size} skipped · ${missingLinks} without links`;
   }
 
   function collectVisibleTweets() {
@@ -202,95 +202,112 @@
       const author = card.querySelector('[data-testid="User-Name"]')?.innerText || '';
       const screenName = post?.screenName || author.match(/@(\w+)/)?.[1] || '';
       const data = extractTweetFromArticle(card, { screenName, url: post?.url || null });
-      const key = JSON.stringify([author, data.createdAt, data.text]);
+      const previous = cardKeys.get(card);
+      const same = previous && previous.text === data.text && previous.author === author &&
+        (!previous.date || !data.createdAt || previous.date === data.createdAt);
+      // Upgrade only this DOM card. Identical captions on other posts are independent.
       if (post) {
-        // A timestamp link can render one scroll later than its text.
-        if (collected.delete(key)) missingLinks--;
-        if (data.createdAt) {
-          const undated = JSON.stringify([author, '', data.text]);
-          if (collected.delete(undated)) missingLinks--;
-          linkedText.add(undated);
+        if (same && previous.key.startsWith('temp:') && collected.delete(previous.key)) missingLinks--;
+        cardKeys.set(card, { key: post.id, author, text: data.text, date: data.createdAt });
+        if (seen.has(post.id) && run.mode === 'all') prior.add(post.id);
+        if (seen.has(post.id) && run.mode === 'new') {
+          if (skipped.has(post.id)) stats.duplicates++;
+          skipped.add(post.id);
+          continue;
         }
-        linkedText.add(key);
-        if (!collected.has(post.id) || !collected.get(post.id).text) {
-          collected.set(post.id, { ...data, id: post.id });
-        }
-      } else if (data.text && !linkedText.has(key) && !collected.has(key)) {
+        const old = collected.get(post.id);
+        if (old) stats.duplicates++;
+        if (!old || data.text.length > old.text.length) collected.set(post.id, { ...data, id: post.id });
+      } else if (data.text && !same) {
+        const key = 'temp:' + crypto.randomUUID();
+        cardKeys.set(card, { key, author, text: data.text, date: data.createdAt });
         collected.set(key, data);
         missingLinks++;
+      } else if (same) {
+        stats.duplicates++;
       }
     }
     return collected.size - before;
   }
 
-  async function runFetch(maxRounds) {
-    if (isRunning) {
-      showToast('Already running!', 'error');
-      return;
-    }
+  async function checkpoint() {
+    if (context().scope !== run.scope) throw new Error('Page changed. Resume on the original tab.');
+    const added = collectVisibleTweets();
+    await request({ type: 'CHECKPOINT', ...run, y: window.scrollY, entries: [...collected] });
+    updateHUD(progress());
+    return added;
+  }
 
+  async function runFetch(options) {
+    if (isRunning) return;
     isRunning = true;
-    lastError = '';
+    lastError = message = stopReason = '';
+    exportId = null;
     stopRequested = false;
     clearTimeout(hudTimer);
     collected.clear();
-    linkedText.clear();
+    skipped.clear();
+    prior.clear();
+    cardKeys = new WeakMap();
     missingLinks = 0;
-    stopReason = '';
-    stats = { rounds: 0, saved: 0, deduped: 0, idle: 0 };
+    stats = { rounds: 0, duplicates: 0 };
 
     try {
       createHUD();
-      const source = detectSource();
-      if (source === 'page') throw new Error('Open x.com/i/history and select Bookmarks or Likes.');
-      await collectRounds(maxRounds, source);
-      if (!collected.size) {
+      const { source, scope, account } = context();
+      if (source === 'page') throw new Error('Cannot identify the selected tab. Select Bookmarks or Likes on X History.');
+      if (!account && (options.mode === 'new' || (options.resume && !options.allowLocal))) {
+        throw new Error('Cannot identify the X account. Show the profile navigation and try again.');
+      }
+      const state = await request({ type: 'BEGIN', scope, mode: options.mode || 'all', resume: options.resume });
+      run = { scope, token: state.token, mode: state.mode };
+      seen = new Set(state.seen);
+      for (const [key, post] of state.entries) {
+        if (seen.has(post.id) && run.mode === 'all') prior.add(post.id);
+        if (seen.has(post.id) && run.mode === 'new') skipped.add(post.id);
+        else collected.set(key, post);
+        if (!post.id) missingLinks++;
+      }
+      const limit = Math.min(5000, Math.max(1, parseInt(options.maxRounds, 10) || DEFAULT_MAX_ROUNDS));
+      await collectRounds(limit, state.y);
+      if (!collected.size && !skipped.size) {
         const root = timeline();
         const count = selector => root.querySelectorAll(selector).length;
         throw new Error(`No posts detected (cards ${count(CARD)}, text ${count(TEXT)}, links ${count(LINK)}, timestamps ${count('time')}).`);
       }
-      updateHUD('Requesting download...');
-      const result = await chrome.runtime.sendMessage({
-        type: 'FETCH_COMPLETE',
-        tweets: Array.from(collected.values()),
-        source,
-        stopReason,
-      });
-      if (!result?.success) throw new Error(result?.error || 'No response from X Fetcher');
-      updateHUD(`Download started for ${result.count} tweets${missingLinks ? ` (${missingLinks} without links)` : ''}`);
+      updateHUD('Saving export…');
+      const result = await request({ type: 'FETCH_COMPLETE', ...run, tweets: [...collected.values()],
+        source, stopReason, format: options.format || 'md' });
+      exportId = result.id;
+      message = result.count ? Object.entries(result.files).map(([kind, file]) => kind + ' ' + file.state).join(', ') :
+        'No new posts found';
+      updateHUD(message + ' · ' + stopReason);
     } catch (err) {
       lastError = err.message;
       updateHUD(lastError);
     } finally {
       isRunning = false;
-      hudTimer = setTimeout(removeHUD, lastError ? 10000 : 3000);
+      hudTimer = setTimeout(removeHUD, lastError ? 10000 : 5000);
     }
   }
 
-  async function collectRounds(maxRounds, source) {
-    await scrollToTop();
-    if (detectSource() !== source) throw new Error('Page changed. Select the original tab and retry.');
-
-    // Collect whatever is visible at the top before first scroll
-    stats.saved += collectVisibleTweets();
-
-    let consecutiveIdle = 0;
+  async function collectRounds(maxRounds, y) {
+    // Reloaded virtual feeds may clamp the restored position. Continue from
+    // the last reachable viewport and merge the saved IDs as content loads.
+    window.scrollTo(0, Math.max(0, (y || 0) - window.innerHeight));
+    await new Promise(resolve => setTimeout(resolve, 800));
+    await checkpoint();
+    let idle = 0;
     for (let round = 0; round < maxRounds && !stopRequested; round++) {
       const before = window.scrollY;
       const height = document.documentElement.scrollHeight;
       window.scrollBy(0, Math.floor(window.innerHeight * 0.8));
-      await new Promise((r) => setTimeout(r, SCROLL_DELAY_MS));
-
-      if (detectSource() !== source) throw new Error('Page changed. Return to the original page and retry.');
-      const newCount = collectVisibleTweets();
-      stats.rounds = round + 1;
-      stats.saved += newCount;
-
-      // Virtualized timelines can keep the same height while scrolling.
-      const advanced = window.scrollY > before || document.documentElement.scrollHeight > height;
-      consecutiveIdle = advanced || newCount ? 0 : consecutiveIdle + 1;
-      updateHUD(`Round ${round + 1}/${maxRounds} | ${collected.size} tweets found${missingLinks ? ` (${missingLinks} without links)` : ''}`);
-      if (consecutiveIdle >= MAX_IDLE_ROUNDS) {
+      await new Promise(resolve => setTimeout(resolve, SCROLL_DELAY_MS));
+      stats.rounds++;
+      const added = await checkpoint();
+      const moved = window.scrollY > before || document.documentElement.scrollHeight > height;
+      idle = moved || added > 0 ? 0 : idle + 1;
+      if (idle >= MAX_IDLE_ROUNDS) {
         stopReason = 'No more scroll progress';
         return;
       }
@@ -307,13 +324,13 @@
       // History can switch tabs without changing the URL.
       const column = document.querySelector('[data-testid="primaryColumn"]') || document;
       const tabs = Array.from(column.querySelectorAll('[role="tablist"] [role="tab"]'));
-      const active = tabs.find(tab => tab.getAttribute('aria-selected') === 'true');
-      if (!active) return 'bookmarks';
-      const label = (active.textContent || active.getAttribute('aria-label') || '').trim();
+      const selected = tabs.filter(tab => tab.getAttribute('aria-selected') === 'true');
+      if (selected.length > 1) return 'page';
+      const active = selected[0];
+      if (!active) return /^\/i\/history\/bookmarks\/?$/.test(p) ? 'bookmarks' : 'page';
+      const label = active.textContent.trim() || active.getAttribute('aria-label')?.trim() || '';
       if (/^(likes|喜欢|喜歡|赞|讚|点赞|いいね)$/i.test(label)) return 'likes';
       if (/^(bookmarks|书签|書籤|收藏|ブックマーク)$/i.test(label)) return 'bookmarks';
-      // X lists Bookmarks first and Likes second in localized two-tab views.
-      if (tabs.length === 2) return active === tabs[0] ? 'bookmarks' : 'likes';
       return 'page';
     }
     if (/^\/i\/bookmarks(?:\/|$)/.test(p)) return 'bookmarks';
@@ -325,7 +342,7 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'START_FETCH') {
-      runFetch(msg.maxRounds || DEFAULT_MAX_ROUNDS);
+      runFetch(msg);
       sendResponse({ started: true });
     }
     if (msg.type === 'STOP_FETCH') {
@@ -334,6 +351,8 @@
     }
     if (msg.type === 'STATUS') {
       sendResponse({
+        ...context(),
+        progress: progress(), message, exportId,
         error: lastError,
         isRunning,
         count: collected.size,

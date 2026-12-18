@@ -49,9 +49,12 @@ For bulk-fetching from the Bookmarks tab (`x.com/i/history`) or likes page.
 How to use:
 1. Load extension in Chrome (developer mode → load unpacked)
 2. Open `x.com/i/history` and select **Bookmarks** or **Likes**
-3. Click extension icon → "Fetch from this page"
-4. Save the Markdown file and check the count, missing links and stop reason. Increase the round limit if the export stopped early.
-5. To save JSON, use **Download JSON** before the background worker loses its in-memory copy.
+3. Select Markdown, JSON, both, or Obsidian Markdown. Choose **Fetch All** or **Fetch New**. See [the skill instructions](SKILL.md) for incremental export rules.
+4. Check the progress counts. Repeated observations include posts visible across scrolls. Skipped posts are previously saved IDs excluded from Fetch New. Unlinked posts are kept even when captions match.
+5. Resume a checkpoint on the same account and feed after a stop or reload. X can reset the scroll position, so the extension may revisit earlier posts. Posts without stable IDs can repeat.
+6. In **Local export history**, check that each file shows **complete**. To retry, select an export and a format, then click **Download selected export**.
+
+Chrome 116 or later is required. The extension uses local storage with the unlimitedStorage permission for large histories and checkpoints. An offscreen document creates local Blob URLs for downloads. No post data is sent to a separate server. Clear local history in shared profiles when finished.
 
 No Native Host or Python installer needed — uses `chrome.downloads` API.
 

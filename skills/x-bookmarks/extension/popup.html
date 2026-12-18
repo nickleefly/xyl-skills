@@ -5,7 +5,7 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      width: 320px;
+      width: 368px;
       font: 13px/1.5 system-ui, -apple-system, sans-serif;
       padding: 16px;
       background: #15202b;
@@ -55,11 +55,17 @@
     #result { font-size: 12px; margin-top: 8px; color: #00ba7c; }
     #error { font-size: 12px; margin-top: 8px; color: #f4212e; }
     label { font-size: 12px; display: block; margin-bottom: 4px; }
-    input[type="number"] {
+    select, input[type="number"] {
       width: 100%; padding: 6px 8px; border-radius: 4px;
       border: 1px solid #38444d; background: #192734; color: #e7e9ea;
       font: 13px/1 system-ui;
     }
+    .row { display:flex; gap:6px; margin-top:8px; }
+    #error, #downloadInfo { overflow-wrap:anywhere; }
+    [hidden] { display:none !important; }
+    #downloadInfo { margin:6px 0; }
+    .secondary { background:#38444d; color:white; }
+    button:focus-visible, select:focus-visible { outline:2px solid white; }
   </style>
 </head>
 <body>
@@ -74,24 +80,37 @@
   </div>
 
   <div class="card">
-    <div class="card-title">Fetch Tweets</div>
-    <label for="maxRounds">Max scroll rounds</label>
-    <input type="number" id="maxRounds" value="20" min="1" max="100">
-    <button class="btn-primary" id="fetchBtn" style="margin-top:8px">Fetch from this page</button>
-    <button class="btn-stop" id="stopBtn" style="display:none">Stop</button>
-    <p class="hint">Open x.com/i/history and select Bookmarks or Likes first.</p>
+    <label for="maxRounds">Scroll limit per run (1–5000)</label>
+    <input type="number" id="maxRounds" value="500" min="1" max="5000" required>
+    <label for="format" style="margin-top:8px">Save as</label>
+    <select id="format">
+      <option value="md">Markdown</option>
+      <option value="json">JSON</option>
+      <option value="both">Both Markdown and JSON</option>
+      <option value="obsidian">Obsidian Markdown</option>
+    </select>
+    <div class="row" id="start">
+      <button class="btn-primary" id="all" disabled>Fetch All</button>
+      <button class="btn-primary" id="new" disabled>Fetch New</button>
+    </div>
+    <div id="draft" hidden>
+      <p class="hint" id="checkpoint"></p>
+      <div class="row"><button class="btn-primary" id="resume">Resume</button>
+      <button class="secondary" id="discard">Discard checkpoint</button></div>
+    </div>
+    <button class="btn-stop" id="stop" hidden>Stop and save</button>
+    <p class="hint">Fetch New skips IDs from completed downloads. Posts without IDs may repeat.</p>
+    <div id="result" role="status"></div>
+    <div id="error" role="alert"></div>
   </div>
-
-  <div class="card" id="downloadCard" style="display:none">
-    <div class="card-title">Download</div>
-    <div id="downloadInfo" style="font-size:13px;margin-bottom:8px"></div>
-    <button class="btn-primary" id="downloadBtn" style="background:#00ba7c">Download Markdown</button>
-    <button class="btn-primary" id="downloadJsonBtn" style="background:#1d9bf0;margin-top:6px">Download JSON</button>
+  <div class="card" id="archive" hidden>
+    <label for="history">Local export history</label>
+    <select id="history"></select>
+    <div id="downloadInfo"></div>
+    <button class="btn-primary" id="download">Download selected export</button>
+    <p class="hint">Uses the format selected above. History stays in this Chrome profile.</p>
   </div>
-
-  <div id="result"></div>
-  <div id="error"></div>
-
+  <button id="clear" class="secondary" hidden>Clear local history and checkpoints</button>
   <script src="popup.js"></script>
 </body>
 </html>
