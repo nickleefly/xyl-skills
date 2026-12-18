@@ -10,13 +10,15 @@ async function getCurrentTab() {
 }
 
 function isXPage(url) {
-  return url && (url.includes('x.com') || url.includes('twitter.com'));
+  return url && ['https://x.com', 'https://twitter.com'].includes(new URL(url).origin);
 }
 
 function detectPageType(url) {
   if (!url) return 'unknown';
-  if (url.includes('/i/bookmarks')) return 'bookmarks';
-  if (url.includes('/likes')) return 'likes';
+  const path = new URL(url).pathname;
+  if (/^\/i\/history(?:\/|$)/.test(path)) return 'history';
+  if (/^\/i\/bookmarks(?:\/|$)/.test(path)) return 'bookmarks';
+  if (/^\/[^/]+\/likes\/?$/.test(path)) return 'likes';
   return 'x-page';
 }
 
@@ -27,7 +29,7 @@ async function checkStoredData() {
     const data = await chrome.runtime.sendMessage({ type: 'GET_STORED_DATA' });
     if (data && data.count) {
       $('downloadCard').style.display = 'block';
-      $('downloadInfo').textContent = `${data.count} tweets from ${data.source} ready`;
+      $('downloadInfo').textContent = `${data.count} tweets from ${data.source} (last non-empty fetch)`;
     }
   } catch {
     // background not ready
@@ -53,18 +55,25 @@ async function init() {
   }
 
   const pageType = detectPageType(tab.url);
-  if (pageType === 'bookmarks' || pageType === 'likes') {
+  if (pageType === 'history') {
+    dot.className = 'status-dot ok';
+    info.textContent = 'History — select the Bookmarks or Likes tab before fetching.';
+  } else if (pageType === 'bookmarks' || pageType === 'likes') {
     dot.className = 'status-dot ok';
     info.textContent = `On ${pageType} page — ready to fetch`;
   } else {
     dot.className = 'status-dot warn';
-    info.textContent = 'On x.com but not bookmarks/likes — fetch may not work';
+    info.textContent = 'Open x.com/i/history and select Bookmarks or Likes.';
+    fetchBtn.disabled = true;
+    return;
   }
 
   // Check if content script is running
   try {
     const status = await chrome.tabs.sendMessage(tab.id, { type: 'STATUS' });
+    if (status.error) $('error').textContent = status.error;
     if (status.isRunning) {
+      startPolling(tab.id);
       fetchBtn.disabled = true;
       $('stopBtn').style.display = 'block';
       info.textContent = `Fetching... ${status.count} tweets found`;
@@ -92,7 +101,7 @@ async function startFetch() {
     });
 
     // Start fetching
-    chrome.tabs.sendMessage(tab.id, {
+    await chrome.tabs.sendMessage(tab.id, {
       type: 'START_FETCH',
       maxRounds,
     });
@@ -123,20 +132,16 @@ function startPolling(tabId) {
         $('stopBtn').style.display = 'none';
         $('fetchBtn').disabled = false;
 
-        // Check if background has data
-        const data = await chrome.runtime.sendMessage({ type: 'GET_STORED_DATA' });
-        if (data && data.count) {
-          $('result').textContent = `Done! ${data.count} tweets fetched.`;
-          $('downloadCard').style.display = 'block';
-          $('downloadInfo').textContent = `${data.count} tweets from ${data.source} ready`;
-        } else {
-          $('result').textContent = 'Fetch complete but no data received.';
-        }
+        $('error').textContent = status.error || '';
+        $('result').textContent = status.error ? '' : `Download started for ${status.count} tweets${status.missingLinks ? ` (${status.missingLinks} without links)` : ''}. ${status.stopReason}.`;
+        await checkStoredData();
       } else {
         $('result').textContent = `Fetching... ${status.count} tweets found`;
       }
-    } catch {
-      // Tab might have been closed
+    } catch (err) {
+      $('error').textContent = err.message;
+      $('stopBtn').style.display = 'none';
+      $('fetchBtn').disabled = false;
       clearInterval(pollTimer);
       pollTimer = null;
     }
@@ -146,51 +151,39 @@ function startPolling(tabId) {
 // --- Stop ---
 
 async function stopFetch() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+  try {
+    const tab = await getCurrentTab();
+    await chrome.tabs.sendMessage(tab.id, { type: 'STOP_FETCH' });
+    $('result').textContent = 'Finishing current round...';
+  } catch (err) {
+    $('error').textContent = err.message;
   }
-  $('stopBtn').style.display = 'none';
-  $('fetchBtn').disabled = false;
-  $('result').textContent = 'Stop requested — scroll will stop after current round';
 }
 
-// --- Download Markdown ---
-
-async function downloadMarkdown() {
-  const data = await chrome.runtime.sendMessage({ type: 'GET_STORED_DATA' });
-  if (!data || !data.markdown) {
-    $('error').textContent = 'No data to download. Fetch first.';
-    return;
+async function downloadFile(format) {
+  $('error').textContent = '';
+  $('result').textContent = '';
+  try {
+    const data = await chrome.runtime.sendMessage({ type: 'GET_STORED_DATA' });
+    if (!data?.count) throw new Error('No data to download. Fetch first.');
+    const now = new Date().toISOString().split('T')[0];
+    const filename = `x-${data.source}-${now}.${format}`;
+    const json = format === 'json';
+    const mime = json ? 'application/json' : 'text/markdown';
+    const body = json ? JSON.stringify(data.tweets, null, 2) : data.markdown;
+    const url = `data:${mime};charset=utf-8,${encodeURIComponent(body)}`;
+    await chrome.downloads.download({ url, filename, saveAs: true });
+    $('result').textContent = 'Download started.';
+  } catch (err) {
+    $('error').textContent = err.message;
   }
-  const now = new Date().toISOString().split('T')[0];
-  const filename = `x-${data.source}-${now}.md`;
-  const dataUrl = 'data:text/markdown;charset=utf-8,' + encodeURIComponent(data.markdown);
-
-  chrome.downloads.download({ url: dataUrl, filename, saveAs: true });
-}
-
-// --- Download JSON ---
-
-async function downloadJson() {
-  const data = await chrome.runtime.sendMessage({ type: 'GET_STORED_DATA' });
-  if (!data || !data.tweets) {
-    $('error').textContent = 'No data to download. Fetch first.';
-    return;
-  }
-  const json = JSON.stringify(data.tweets, null, 2);
-  const now = new Date().toISOString().split('T')[0];
-  const filename = `x-${data.source}-${now}.json`;
-  const dataUrl = 'data:application/json;charset=utf-8,' + encodeURIComponent(json);
-
-  chrome.downloads.download({ url: dataUrl, filename, saveAs: true });
 }
 
 // --- Event Listeners ---
 
 $('fetchBtn').addEventListener('click', startFetch);
 $('stopBtn').addEventListener('click', stopFetch);
-$('downloadBtn').addEventListener('click', downloadMarkdown);
-$('downloadJsonBtn').addEventListener('click', downloadJson);
+$('downloadBtn').addEventListener('click', () => downloadFile('md'));
+$('downloadJsonBtn').addEventListener('click', () => downloadFile('json'));
 
 init();

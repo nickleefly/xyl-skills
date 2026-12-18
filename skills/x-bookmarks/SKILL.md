@@ -5,7 +5,7 @@ description: Fetch and save X/Twitter bookmarks, likes, and individual tweets as
 
 # X Bookmarks Fetcher
 
-Save X/Twitter content as Markdown without API tokens or session cookies.
+Save X/Twitter content as Markdown without manually supplying API tokens or cookies. Bulk exports require a signed-in X tab.
 
 ## Components
 
@@ -14,7 +14,7 @@ Save X/Twitter content as Markdown without API tokens or session cookies.
 | `fetch-tweet.js` | CLI — fetch individual tweets by URL via FxTwitter API |
 | `extension/` | Chrome extension — scrape bookmarks/likes pages from DOM |
 | `filter-bookmarks.js` | Filter bookmark JSON by date (legacy) |
-| `convert-bookmarks-to-md.js` | Convert bookmark JSON to MD (legacy, for bird CLI users) |
+| `convert-bookmarks-to-md.js` | Convert extension or legacy bird JSON to Markdown |
 
 ## Quick Start
 
@@ -41,15 +41,19 @@ node skills/x-bookmarks/fetch-tweet.js --url URL -o weekly-digest.md
 
 1. Open `chrome://extensions` → enable Developer Mode
 2. Click "Load unpacked" → select `skills/x-bookmarks/extension/`
-3. Navigate to `x.com/i/bookmarks` or your likes page
+3. Open `x.com/i/history` and select **Bookmarks** or **Likes**
 4. Click the extension icon → "Fetch from this page"
-5. A `.md` file will be downloaded automatically
+5. Keep the tab open and save the Markdown file when Chrome prompts you.
+6. Check the post count, missing links and stop reason. If the scroll limit was reached, increase **Max scroll rounds** and fetch again. An idle feed can also indicate a loading delay.
+7. For JSON, reopen the popup and click **Download JSON** promptly. The last export is held in memory and can disappear when Chrome stops the extension worker.
+
+To convert a saved JSON export, run `node skills/x-bookmarks/convert-bookmarks-to-md.js export.json -o export.md`. Date filters use post creation dates, not the date you bookmarked a post.
 
 ## How It Works
 
 - **CLI**: Uses [FxTwitter API](https://docs.fxtwitter.com/) — a free, public, no-auth API that returns tweet data in JSON format
 - **Extension**: Scrapes tweets from the DOM on x.com using `data-testid` selectors, then downloads via Chrome's `chrome.downloads` API
-- **No tokens, no cookies, no account freeze risk**
+- The extension reads rendered posts locally. The individual-post CLI sends post identifiers to FxTwitter.
 
 ## Output Format
 
@@ -78,6 +82,6 @@ Likes: 42 | Retweets: 10 | Replies: 5 | Views: 12K
 | Issue | Solution |
 |-------|----------|
 | Tweet returns 404 | Tweet may be deleted, private, or from a suspended account |
-| Extension can't find tweets | X may have changed their DOM structure — check `data-testid` selectors |
+| Extension can't find tweets | Check the selected History tab and visible posts. Record the cards, text, links and timestamps counts from the error. |
 | Rate limited | Wait a few minutes and retry |
-| Extension HUD not showing | Reload the extension in chrome://extensions |
+| Extension HUD not showing | Reload the extension in chrome://extensions, then refresh the X tab |

@@ -8,6 +8,9 @@
 (function () {
   'use strict';
 
+  if (globalThis.xFetcherLoaded) return;
+  globalThis.xFetcherLoaded = true;
+
   const SCROLL_DELAY_MS = 2000;
   const MAX_IDLE_ROUNDS = 3;
   const DEFAULT_MAX_ROUNDS = 20;
@@ -15,7 +18,13 @@
   // --- State ---
 
   let isRunning = false;
-  let collected = new Map(); // url -> tweet data
+  let lastError = '';
+  let hudTimer;
+  let stopRequested = false;
+  const collected = new Map();
+  const linkedText = new Set();
+  let missingLinks = 0;
+  let stopReason = '';
   let stats = { rounds: 0, saved: 0, deduped: 0, idle: 0 };
 
   // --- HUD ---
@@ -69,41 +78,45 @@
 
   // --- DOM Extraction ---
 
-  function findClosestTestId(el, testId) {
-    let current = el;
-    while (current && current !== document.body) {
-      if (current.getAttribute?.('data-testid') === testId) return current;
-      current = current.parentElement;
-    }
-    return null;
+  const CARD = 'article, [role="article"], [data-testid="tweet"], [data-testid="post"], [data-testid="cellInnerDiv"], [role="listitem"]';
+  const TEXT = '[data-testid="tweetText"], [data-testid="postText"]';
+  const LINK = 'a[href*="/status/"], a[href*="/statuses/"], a[href*="/post/"]';
+  const EXCLUDED = '[data-testid="quoteTweet"], [data-testid="sidebarColumn"], [aria-hidden="true"], aside';
+
+  function timeline() {
+    return document.querySelector('[data-testid="primaryColumn"]') ||
+      document.querySelector('main, [role="main"]') || document;
   }
 
-  function extractTweetFromArticle(article) {
-    const data = {};
+  function parsePostLink(link) {
+    let url;
+    try {
+      url = new URL(link.getAttribute('href'), window.location.href);
+    } catch {
+      return null;
+    }
+    if (!/^(?:www\.|mobile\.)?(?:x|twitter)\.com$/i.test(url.hostname)) return null;
+    const match = url.pathname.match(/^\/(i\/web|[\w]+)\/(?:status|statuses|post)\/(\d+)(?:\/|$)/);
+    if (!match) return null;
+    const [, owner, id] = match;
+    const screenName = owner === 'i' || owner === 'i/web' ? '' : owner;
+    return { id, screenName, url: `https://x.com/${screenName || 'i'}/status/${id}` };
+  }
 
-    // URL — prefer timestamp link
-    const statusLinks = article.querySelectorAll('a[href*="/status/"]');
-    const quoteTweet = article.querySelector('[data-testid="quoteTweet"]');
-    let bestLink = null;
-    for (const link of statusLinks) {
-      if (quoteTweet?.contains(link)) continue;
-      if (link.querySelector('time')) { bestLink = link; break; }
+  function postContainer(link, root) {
+    const card = link.closest(CARD);
+    if (card) return card;
+    // Some layouts use plain divs. Stop before crossing into another post.
+    let best = link;
+    for (let el = link.parentElement; el && el !== root; el = el.parentElement) {
+      if (el.querySelectorAll('time').length > 1 || el.querySelectorAll(TEXT).length > 1) break;
+      best = el;
+      if (el.querySelector(TEXT)) break;
     }
-    if (!bestLink) {
-      for (const link of statusLinks) {
-        if (quoteTweet?.contains(link)) continue;
-        bestLink = link; break;
-      }
-    }
-    if (bestLink) {
-      const match = bestLink.href.match(/(?:x\.com|twitter\.com)\/([a-zA-Z0-9_]{1,15})\/status\/(\d+)/);
-      if (match) {
-        data.url = `https://x.com/${match[1]}/status/${match[2]}`;
-        data.screenName = match[1];
-      }
-    }
-    if (!data.url) return null;
+    return best;
+  }
 
+  function extractTweetFromArticle(article, data) {
     // Author name
     const userEl = article.querySelector('[data-testid="User-Name"]');
     if (userEl) {
@@ -112,12 +125,12 @@
     }
 
     // Text
-    const textEl = article.querySelector('[data-testid="tweetText"]');
+    const textEl = article.querySelector(TEXT) || article.querySelector('div[lang]');
     data.text = textEl ? textEl.innerText.trim() : '';
 
     // Date
     const timeEl = article.querySelector('time');
-    data.createdAt = timeEl ? timeEl.getAttribute('datetime') : '';
+    data.createdAt = timeEl?.getAttribute('datetime') || '';
 
     // Metrics
     const group = article.querySelector('[role="group"]');
@@ -168,22 +181,46 @@
     return new Promise((r) => setTimeout(r, 800));
   }
 
-  function scrollToBottom() {
-    window.scrollTo(0, document.documentElement.scrollHeight);
-    return new Promise((r) => setTimeout(r, SCROLL_DELAY_MS));
-  }
-
   function collectVisibleTweets() {
-    const articles = document.querySelectorAll('article[data-testid="tweet"]');
-    let newCount = 0;
-    for (const article of articles) {
-      const data = extractTweetFromArticle(article);
-      if (!data || !data.url) continue;
-      if (collected.has(data.url)) continue;
-      collected.set(data.url, data);
-      newCount++;
+    const root = timeline();
+    const cards = new Map();
+    for (const el of root.querySelectorAll(`${LINK}, ${TEXT}`)) {
+      if (el.closest(EXCLUDED)) continue;
+      if (el.matches(TEXT)) {
+        const card = el.closest(CARD) || el.parentElement;
+        if (!cards.has(card)) cards.set(card, null);
+        continue;
+      }
+      const post = parsePostLink(el);
+      if (!post) continue;
+      const card = postContainer(el, root);
+      if (!cards.get(card) || el.querySelector('time')) cards.set(card, post);
     }
-    return newCount;
+
+    const before = collected.size;
+    for (const [card, post] of cards) {
+      const author = card.querySelector('[data-testid="User-Name"]')?.innerText || '';
+      const screenName = post?.screenName || author.match(/@(\w+)/)?.[1] || '';
+      const data = extractTweetFromArticle(card, { screenName, url: post?.url || null });
+      const key = JSON.stringify([author, data.createdAt, data.text]);
+      if (post) {
+        // A timestamp link can render one scroll later than its text.
+        if (collected.delete(key)) missingLinks--;
+        if (data.createdAt) {
+          const undated = JSON.stringify([author, '', data.text]);
+          if (collected.delete(undated)) missingLinks--;
+          linkedText.add(undated);
+        }
+        linkedText.add(key);
+        if (!collected.has(post.id) || !collected.get(post.id).text) {
+          collected.set(post.id, { ...data, id: post.id });
+        }
+      } else if (data.text && !linkedText.has(key) && !collected.has(key)) {
+        collected.set(key, data);
+        missingLinks++;
+      }
+    }
+    return collected.size - before;
   }
 
   async function runFetch(maxRounds) {
@@ -193,91 +230,115 @@
     }
 
     isRunning = true;
+    lastError = '';
+    stopRequested = false;
+    clearTimeout(hudTimer);
     collected.clear();
+    linkedText.clear();
+    missingLinks = 0;
+    stopReason = '';
     stats = { rounds: 0, saved: 0, deduped: 0, idle: 0 };
 
-    createHUD();
+    try {
+      createHUD();
+      const source = detectSource();
+      if (source === 'page') throw new Error('Open x.com/i/history and select Bookmarks or Likes.');
+      await collectRounds(maxRounds, source);
+      if (!collected.size) {
+        const root = timeline();
+        const count = selector => root.querySelectorAll(selector).length;
+        throw new Error(`No posts detected (cards ${count(CARD)}, text ${count(TEXT)}, links ${count(LINK)}, timestamps ${count('time')}).`);
+      }
+      updateHUD('Requesting download...');
+      const result = await chrome.runtime.sendMessage({
+        type: 'FETCH_COMPLETE',
+        tweets: Array.from(collected.values()),
+        source,
+        stopReason,
+      });
+      if (!result?.success) throw new Error(result?.error || 'No response from X Fetcher');
+      updateHUD(`Download started for ${result.count} tweets${missingLinks ? ` (${missingLinks} without links)` : ''}`);
+    } catch (err) {
+      lastError = err.message;
+      updateHUD(lastError);
+    } finally {
+      isRunning = false;
+      hudTimer = setTimeout(removeHUD, lastError ? 10000 : 3000);
+    }
+  }
+
+  async function collectRounds(maxRounds, source) {
     await scrollToTop();
+    if (detectSource() !== source) throw new Error('Page changed. Select the original tab and retry.');
 
     // Collect whatever is visible at the top before first scroll
     stats.saved += collectVisibleTweets();
 
     let consecutiveIdle = 0;
-    let prevScrollHeight = 0;
-
-    for (let round = 0; round < maxRounds; round++) {
-      // Scroll down incrementally — target ~80% of viewport per step
-      const step = Math.floor(window.innerHeight * 0.8);
-      window.scrollBy(0, step);
+    for (let round = 0; round < maxRounds && !stopRequested; round++) {
+      const before = window.scrollY;
+      const height = document.documentElement.scrollHeight;
+      window.scrollBy(0, Math.floor(window.innerHeight * 0.8));
       await new Promise((r) => setTimeout(r, SCROLL_DELAY_MS));
 
-      // Collect after scroll and render
+      if (detectSource() !== source) throw new Error('Page changed. Return to the original page and retry.');
       const newCount = collectVisibleTweets();
       stats.rounds = round + 1;
+      stats.saved += newCount;
 
-      // Also track if page grew (new content loaded)
-      const currentHeight = document.documentElement.scrollHeight;
-      const pageGrew = currentHeight > prevScrollHeight;
-      prevScrollHeight = currentHeight;
-
-      if (newCount === 0 && !pageGrew) {
-        consecutiveIdle++;
-      } else {
-        consecutiveIdle = 0;
-        stats.saved += newCount;
-      }
-
-      updateHUD(`Round ${round + 1}/${maxRounds} | ${collected.size} tweets found`);
-
+      // Virtualized timelines can keep the same height while scrolling.
+      const advanced = window.scrollY > before || document.documentElement.scrollHeight > height;
+      consecutiveIdle = advanced || newCount ? 0 : consecutiveIdle + 1;
+      updateHUD(`Round ${round + 1}/${maxRounds} | ${collected.size} tweets found${missingLinks ? ` (${missingLinks} without links)` : ''}`);
       if (consecutiveIdle >= MAX_IDLE_ROUNDS) {
-        updateHUD(`Done: ${collected.size} tweets (idle stop)`);
-        break;
-      }
-
-      // If we've reached the bottom and page isn't growing, count as idle
-      const atBottom = (window.innerHeight + window.scrollY) >= (currentHeight - 100);
-      if (atBottom && !pageGrew) {
-        // Do a final full collect at the bottom
-        const finalCount = collectVisibleTweets();
-        stats.saved += finalCount;
-        if (finalCount === 0) {
-          consecutiveIdle++;
-          if (consecutiveIdle >= MAX_IDLE_ROUNDS) {
-            updateHUD(`Done: ${collected.size} tweets (reached bottom)`);
-            break;
-          }
-        }
+        stopReason = 'No more scroll progress';
+        return;
       }
     }
-
-    const tweets = Array.from(collected.values());
-    chrome.runtime.sendMessage({
-      type: 'FETCH_COMPLETE',
-      tweets,
-      source: detectSource(),
-    });
-
-    isRunning = false;
-    setTimeout(removeHUD, 2000);
+    stopReason = stopRequested ? 'Stopped by user' : 'Scroll limit reached';
   }
 
   function detectSource() {
     const p = window.location.pathname;
-    if (p.includes('/bookmarks')) return 'bookmarks';
-    if (p.includes('/likes')) return 'likes';
+    if (/^\/i\/history(?:\/|$)/.test(p)) {
+      if (/^\/i\/history\/likes\/?$/.test(p)) return 'likes';
+      if (!/^\/i\/history(?:\/bookmarks)?\/?$/.test(p)) return 'page';
+
+      // History can switch tabs without changing the URL.
+      const column = document.querySelector('[data-testid="primaryColumn"]') || document;
+      const tabs = Array.from(column.querySelectorAll('[role="tablist"] [role="tab"]'));
+      const active = tabs.find(tab => tab.getAttribute('aria-selected') === 'true');
+      if (!active) return 'bookmarks';
+      const label = (active.textContent || active.getAttribute('aria-label') || '').trim();
+      if (/^(likes|喜欢|喜歡|赞|讚|点赞|いいね)$/i.test(label)) return 'likes';
+      if (/^(bookmarks|书签|書籤|收藏|ブックマーク)$/i.test(label)) return 'bookmarks';
+      // X lists Bookmarks first and Likes second in localized two-tab views.
+      if (tabs.length === 2) return active === tabs[0] ? 'bookmarks' : 'likes';
+      return 'page';
+    }
+    if (/^\/i\/bookmarks(?:\/|$)/.test(p)) return 'bookmarks';
+    if (/^\/[^/]+\/likes\/?$/.test(p)) return 'likes';
     return 'page';
   }
 
   // --- Message Handling ---
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'START_FETCH') {
       runFetch(msg.maxRounds || DEFAULT_MAX_ROUNDS);
+      sendResponse({ started: true });
+    }
+    if (msg.type === 'STOP_FETCH') {
+      stopRequested = true;
+      sendResponse({ stopped: true });
     }
     if (msg.type === 'STATUS') {
-      return Promise.resolve({
+      sendResponse({
+        error: lastError,
         isRunning,
         count: collected.size,
+        missingLinks,
+        stopReason,
         rounds: stats.rounds,
         pathname: window.location.pathname,
       });

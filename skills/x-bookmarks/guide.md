@@ -10,7 +10,7 @@ skills/x-bookmarks/
 ├── guide.md                    # This file
 ├── fetch-tweet.js              # CLI tool — fetch tweets via FxTwitter API
 ├── filter-bookmarks.js         # Filter bookmark JSON by date (legacy)
-├── convert-bookmarks-to-md.js  # Convert bookmark JSON to MD (legacy)
+├── convert-bookmarks-to-md.js  # Convert extension or legacy JSON to Markdown
 └── extension/                  # Chrome extension for bookmarks/likes scraping
     ├── manifest.json           # Manifest V3
     ├── content.js              # DOM scraper
@@ -44,13 +44,14 @@ Features:
 
 ### 2. Chrome Extension
 
-For bulk-fetching from the bookmarks page (`x.com/i/bookmarks`) or likes page.
+For bulk-fetching from the Bookmarks tab (`x.com/i/history`) or likes page.
 
 How to use:
 1. Load extension in Chrome (developer mode → load unpacked)
-2. Navigate to `x.com/i/bookmarks` or your likes page
+2. Open `x.com/i/history` and select **Bookmarks** or **Likes**
 3. Click extension icon → "Fetch from this page"
-4. The extension scrolls through the page, collects all visible tweets, and downloads a `.md` file
+4. Save the Markdown file and check the count, missing links and stop reason. Increase the round limit if the export stopped early.
+5. To save JSON, use **Download JSON** before the background worker loses its in-memory copy.
 
 No Native Host or Python installer needed — uses `chrome.downloads` API.
 
@@ -65,3 +66,7 @@ No Native Host or Python installer needed — uses `chrome.downloads` API.
 - No external dependencies — use Node.js built-in modules only
 - Output Markdown follows GitHub Flavored Markdown
 - Skill definition follows Claude Code skill format
+
+## Regression tests
+
+Run `npm ci && npm test` in `skills/x-bookmarks/tests`. These tests use simulated X pages and Chrome APIs. For a live check, reload the extension and X tab, export a short list, and compare the first and last visible posts with the saved file.

@@ -28,7 +28,7 @@ function formatDate(dateStr) {
   return d.toISOString().split('T')[0];
 }
 
-function buildMarkdown(tweets, source) {
+function buildMarkdown(tweets, source, stopReason) {
   const now = new Date().toISOString().split('T')[0];
   const lines = [
     '# X Bookmarks',
@@ -36,6 +36,8 @@ function buildMarkdown(tweets, source) {
     `Fetched: ${now}`,
     `Source: ${source}`,
     `Total: ${tweets.length} tweets`,
+    `Without links: ${tweets.filter(t => !t.url).length}`,
+    `Stopped: ${stopReason}`,
     '',
     '---',
     '',
@@ -57,7 +59,7 @@ function buildMarkdown(tweets, source) {
     if (tweet.views) metrics.push(`Views: ${formatCount(tweet.views)}`);
     if (metrics.length) lines.push(metrics.join(' | '));
 
-    lines.push(`[View tweet](${tweet.url})`);
+    lines.push(tweet.url ? `[View tweet](${tweet.url})` : '*Original post link unavailable.*');
 
     for (const m of tweet.media || []) {
       lines.push('');
@@ -76,12 +78,12 @@ function buildMarkdown(tweets, source) {
 
 // --- Download ---
 
-function triggerDownload(markdown, source) {
+async function triggerDownload(markdown, source) {
   const now = new Date().toISOString().split('T')[0];
   const filename = `x-${source}-${now}.md`;
   const dataUrl = 'data:text/markdown;charset=utf-8,' + encodeURIComponent(markdown);
 
-  chrome.downloads.download({
+  return chrome.downloads.download({
     url: dataUrl,
     filename,
     saveAs: true,
@@ -94,32 +96,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'FETCH_COMPLETE') {
     const { tweets, source } = msg;
     if (!tweets || tweets.length === 0) {
-      sendResponse({ success: false, error: 'No tweets found' });
+      sendResponse({ success: false, error: 'No tweets found. Wait for tweets to load, then try again.' });
       return;
     }
 
-    const markdown = buildMarkdown(tweets, source);
+    const markdown = buildMarkdown(tweets, source, msg.stopReason);
     storedData = { tweets, source, markdown, count: tweets.length };
 
-    // Auto-download
-    triggerDownload(markdown, source);
-
-    sendResponse({ success: true, count: tweets.length });
+    triggerDownload(markdown, source).then(
+      () => sendResponse({ success: true, count: tweets.length }),
+      err => sendResponse({ success: false, error: err.message })
+    );
     return true;
   }
 
   if (msg.type === 'GET_STORED_DATA') {
-    sendResponse(storedData || null);
-    return;
-  }
-
-  if (msg.type === 'DOWNLOAD_AGAIN') {
-    if (storedData) {
-      triggerDownload(storedData.markdown, storedData.source);
-      sendResponse({ success: true });
-    } else {
-      sendResponse({ success: false, error: 'No data to download' });
-    }
-    return;
+    sendResponse(storedData);
   }
 });

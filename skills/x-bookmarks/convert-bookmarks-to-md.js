@@ -91,14 +91,14 @@ function convertToMarkdown(bookmarks) {
   ];
 
   for (const tweet of bookmarks) {
-    const authorName = tweet.author?.name || 'Unknown';
-    const username = tweet.author?.username || 'unknown';
+    const authorName = tweet.author?.name || (typeof tweet.author === 'string' && tweet.author) || 'Unknown';
+    const username = tweet.author?.username || tweet.screenName || 'unknown';
     const text = escapeMarkdown(tweet.text || '');
     const createdAt = formatDate(tweet.createdAt);
-    const likes = tweet.likeCount ?? 0;
-    const retweets = tweet.retweetCount ?? 0;
-    const replies = tweet.replyCount ?? 0;
-    const tweetUrl = `https://x.com/${username}/status/${tweet.id}`;
+    const likes = tweet.likeCount ?? tweet.likes ?? 0;
+    const retweets = tweet.retweetCount ?? tweet.retweets ?? 0;
+    const replies = tweet.replyCount ?? tweet.replies ?? 0;
+    const tweetUrl = tweet.url || (tweet.id ? `https://x.com/${username}/status/${tweet.id}` : null);
 
     lines.push(`## ${authorName} (@${username})`);
     lines.push(`**Date:** ${createdAt}`);
@@ -106,7 +106,10 @@ function convertToMarkdown(bookmarks) {
     lines.push(text);
     lines.push('');
     lines.push(`- Likes: ${likes} | Retweets: ${retweets} | Replies: ${replies}`);
-    lines.push(`- [View tweet](${tweetUrl})`);
+    lines.push(tweetUrl ? `- [View tweet](${tweetUrl})` : '*Original post link unavailable.*');
+    for (const media of tweet.media || []) {
+      if (media.type === 'image' && media.url) lines.push(`![image](${media.url})`);
+    }
 
     // Handle quoted tweet if present
     if (tweet.quotedTweet) {
